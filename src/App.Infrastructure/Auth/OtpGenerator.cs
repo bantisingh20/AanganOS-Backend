@@ -7,9 +7,10 @@ using Microsoft.Extensions.Options;
 namespace App.Infrastructure.Auth;
 
 /// <summary>
-/// Issues OTP codes. A fixed test OTP (Auth:DefaultOtp) is used ONLY when the environment is
-/// Development AND Auth:UseDefaultOtp is true. Anywhere else the setting is ignored (with a warning),
-/// so a copied config can never turn on a login bypass in production.
+/// Issues OTP codes. When Auth:UseDefaultOtp is true (in appsettings or an environment variable),
+/// every OTP is the fixed Auth:DefaultOtp and no SMS is sent, in any environment, so a test site
+/// without an SMS plan can run the whole flow. Keep it false on the live site: anyone who knows the
+/// code could sign in as any user. A warning is logged at startup whenever it is on.
 /// </summary>
 public sealed class OtpGenerator : IOtpGenerator
 {
@@ -21,14 +22,14 @@ public sealed class OtpGenerator : IOtpGenerator
         var defaultOtp = auth.DefaultOtp?.Trim();
         if (auth.UseDefaultOtp && !string.IsNullOrEmpty(defaultOtp))
         {
+            _fixedOtp = defaultOtp;
             if (environment.IsDevelopment())
             {
-                _fixedOtp = defaultOtp;
-                logger.LogWarning("Auth:UseDefaultOtp is ON (Development) — every OTP is the fixed test code.");
+                logger.LogWarning("Auth:UseDefaultOtp is ON ({Environment}): every OTP is the fixed test code.", environment.EnvironmentName);
             }
             else
             {
-                logger.LogWarning("Auth:UseDefaultOtp is set in {Environment}; ignored. Fixed OTPs are allowed only in Development.", environment.EnvironmentName);
+                logger.LogError("Auth:UseDefaultOtp is ON in {Environment}: every OTP is the fixed test code and no SMS is sent. Turn it off before going live.", environment.EnvironmentName);
             }
         }
     }

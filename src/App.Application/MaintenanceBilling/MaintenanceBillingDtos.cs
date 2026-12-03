@@ -23,7 +23,34 @@ public sealed record MaintenanceCollectionSummaryDto(
     int PaidBillCount,
     int UnpaidBillCount,
     IReadOnlyList<MaintenanceCollectionByCommunityDto> ByCommunity,
-    decimal TotalReceived = 0m);
+    decimal TotalReceived = 0m,
+    IReadOnlyList<MaintenancePendingByMonthDto>? ByMonth = null,
+    IReadOnlyList<MaintenancePendingByUnitDto>? ByUnit = null);
+
+/// <summary>Total pending maintenance for one unit (flat) across all its unpaid months.</summary>
+public sealed record MaintenancePendingByUnitDto(
+    Guid UnitId,
+    string UnitNumber,
+    string? CommunityCode,
+    Guid CommunityId,
+    string CommunityName,
+    int PendingBillCount,
+    int OldestPeriodYear,
+    int OldestPeriodMonth,
+    decimal Billed,
+    decimal Pending,
+    string? ResidentName = null,
+    string? ResidentPhotoFileId = null,
+    int OtherResidentCount = 0);
+
+/// <summary>Pending maintenance for one billing month: how many bills and units, and how much is still due.</summary>
+public sealed record MaintenancePendingByMonthDto(
+    int PeriodYear,
+    int PeriodMonth,
+    int PendingBillCount,
+    int PendingUnitCount,
+    decimal Billed,
+    decimal Pending);
 
 public sealed record MaintenanceCollectionByCommunityDto(
     Guid CommunityId,
@@ -45,17 +72,25 @@ public sealed record MaintenanceExpenseDto(
     string Vendor,
     string Notes,
     string? CommunityName = null,
-    string? OrganizationName = null);
+    string? OrganizationName = null,
+    Guid? OrganizationId = null,
+    string? Scope = null,
+    IReadOnlyList<MaintenanceExpenseAttachmentDto>? Attachments = null);
+
+/// <summary>A file (bill, receipt, invoice) attached to an expense; download it from /api/v1/files/{Id}.</summary>
+public sealed record MaintenanceExpenseAttachmentDto(Guid Id, string FileName, string ContentType, long SizeBytes);
 
 public sealed record SaveMaintenanceExpenseRequest(
-    Guid CommunityId,
+    Guid? CommunityId,
     string Direction,
     string Category,
     string Title,
     decimal Amount,
     DateTime SpentOnUtc,
     string? Vendor,
-    string? Notes);
+    string? Notes,
+    Guid? OrganizationId = null,
+    IReadOnlyList<Guid>? AttachmentFileIds = null);
 
 public sealed record SetMaintenanceChargeRequest(
     Guid CommunityId,
@@ -93,7 +128,9 @@ public sealed record MaintenanceBillDto(
     bool PendingApproval = false,
     string? UnitNumber = null,
     string? CommunityName = null,
-    string? OrganizationName = null);
+    string? OrganizationName = null,
+    Guid? PendingPaymentId = null,
+    decimal? PendingPaymentAmount = null);
 
 public sealed record GenerateBillsRequest(
     Guid CommunityId,

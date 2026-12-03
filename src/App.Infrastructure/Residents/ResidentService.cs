@@ -391,7 +391,8 @@ public sealed class ResidentService(
             join u in db.Units.AsNoTracking() on h.UnitId equals u.Id
             join c in db.Communities.AsNoTracking().IgnoreQueryFilters() on u.CommunityId equals c.Id into cj
             from c in cj.DefaultIfEmpty()
-            orderby h.StartDate
+            orderby (c != null ? c.Code : null), u.UnitNumber.Substring(0, 1), u.UnitNumber.Length, u.UnitNumber
+            // unit order (wing, then flat number) — the client shows units as returned
             select new ResidentHouseholdUnitDto(
                 u.Id, u.UnitNumber, u.UnitType, u.UnitStatus, u.Floor, u.CommunityId, h.Relationship, h.StartDate, c != null ? c.Code : null))
             .ToListAsync(cancellationToken);
@@ -422,7 +423,8 @@ public sealed class ResidentService(
             where !u.IsDeleted
             join c in db.Communities.AsNoTracking().IgnoreQueryFilters() on u.CommunityId equals c.Id into cj
             from c in cj.DefaultIfEmpty()
-            orderby h.StartDate
+            orderby (c != null ? c.Code : null), u.UnitNumber.Substring(0, 1), u.UnitNumber.Length, u.UnitNumber
+            // unit order (wing, then flat number) — the client shows units as returned
             select new ResidentHouseholdUnitDto(
                 u.Id, u.UnitNumber, u.UnitType, u.UnitStatus, u.Floor, u.CommunityId, h.Relationship, h.StartDate, c != null ? c.Code : null))
             .ToListAsync(cancellationToken);

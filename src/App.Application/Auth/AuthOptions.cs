@@ -18,6 +18,10 @@ public sealed class AuthOptions
     [Range(4, 10)]
     public int OtpLength { get; init; } = 6;
 
+    /// <summary>Login PIN length: 4 or 6 digits (any other value means 4).</summary>
+    [Range(4, 6)]
+    public int PinLength { get; init; } = 4;
+
     [MaxLength(10)]
     public string DefaultOtp { get; init; } = "123456";
 

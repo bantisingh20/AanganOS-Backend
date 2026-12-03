@@ -98,6 +98,8 @@ public sealed class AuthServiceTests : IDisposable
             => Task.CompletedTask;
         public Task<IReadOnlyList<MasterDataEntry>> GetMasterDataAsync(string listKey, Guid? communityId = null, bool includeInactive = false, CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<MasterDataEntry>>([]);
+        public Task<IReadOnlyList<string>> ListMasterDataKeysAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<string>>([]);
         public Task SetMasterDataAsync(string listKey, MasterDataEntry entry, Guid? communityId = null, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
         public Task<IReadOnlyList<ConfigRow>> ListConfigAsync(string? search = null, CancellationToken cancellationToken = default)

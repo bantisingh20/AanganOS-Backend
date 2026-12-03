@@ -16,4 +16,7 @@ public static class AuthConfigKeys
 
     /// <summary>OTP validity window in minutes (overrides <see cref="AuthOptions.OtpExpiryMinutes"/>).</summary>
     public const string OtpExpiryMinutes = "auth.otp.expiryMinutes";
+
+    /// <summary>Login PIN length, 4 or 6 (overrides <see cref="AuthOptions.PinLength"/>).</summary>
+    public const string PinLength = "auth.pin.length";
 }

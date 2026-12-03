@@ -52,7 +52,7 @@ public sealed record PublicWingDto(Guid Id, string Name, string Level, Guid? Par
 /// <summary>A unit for the onboarding picker (number + wing only).</summary>
 public sealed record PublicUnitDto(Guid Id, string UnitNumber, Guid? WingId);
 
-/// <summary>Submit a resident join request (anonymous). PIN is the 4-digit login code.</summary>
+/// <summary>Submit a resident join request (anonymous). PIN is the login PIN (configured 4 or 6 digits).</summary>
 public sealed record SubmitJoinRequest(
     Guid CommunityId,
     Guid UnitId,

@@ -78,6 +78,8 @@ public sealed class MaintenanceExpenseEntityConfiguration : IEntityTypeConfigura
         builder.HasKey(e => e.Id);
 
         builder.Property(e => e.Direction).IsRequired().HasMaxLength(10).HasDefaultValue("debit");
+        builder.Property(e => e.OrganizationId);
+        builder.Property(e => e.Scope).HasMaxLength(20);
         builder.Property(e => e.Category).IsRequired().HasMaxLength(60);
         builder.Property(e => e.Title).IsRequired().HasMaxLength(200);
         builder.Property(e => e.Amount).HasPrecision(18, 2);

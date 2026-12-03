@@ -20,9 +20,30 @@ public sealed class AuthController(IAuthService auth, CurrentUser currentUser) :
     public async Task<IActionResult> Login([FromBody] LoginBody body, CancellationToken ct)
     {
         var result = await auth.LoginAsync(
-            new LoginRequest(body.Identifier, body.Password, body.OneSignalPlayerId, body.Platform), ct);
+            new LoginRequest(body.Identifier, body.Password ?? string.Empty, body.OneSignalPlayerId, body.Platform, body.Pin), ct);
         var response = new LoginResponse(result.AccessToken, result.ExpiresAtUtc, result.Roles, result.RefreshToken, result.User);
         return Ok(ApiResult<LoginResponse>.Ok(response, string.Empty));
+    }
+
+    /// <summary>Which sign-in to show for a number: PIN first when the account has one.</summary>
+    [HttpPost("login-options")]
+    public async Task<IActionResult> LoginOptions([FromBody] LoginOptionsBody body, CancellationToken ct)
+    {
+        var options = await auth.GetLoginOptionsAsync(body.Identifier, ct);
+        return Ok(ApiResult<LoginOptionsResponse>.Ok(new LoginOptionsResponse(options.HasPin, options.PinLength), string.Empty));
+    }
+
+    /// <summary>Set or change the login PIN of the signed-in user (current password required).</summary>
+    [HttpPost("pin")]
+    public async Task<IActionResult> SetPin([FromBody] SetPinBody body, CancellationToken ct)
+    {
+        if (currentUser.UserId is not { } userId)
+        {
+            throw new UnauthenticatedException();
+        }
+
+        await auth.SetPinAsync(userId, new SetPinRequest(body.CurrentPassword ?? string.Empty, body.Pin ?? string.Empty), ct);
+        return Ok(ApiResult<SetPinResponse>.Ok(new SetPinResponse(true), string.Empty));
     }
 
     [HttpPost("refresh")]
@@ -205,9 +226,13 @@ public sealed class AuthController(IAuthService auth, CurrentUser currentUser) :
         [MaxLength(256)]
         public string Identifier { get; init; } = string.Empty;
 
-        [Required(AllowEmptyStrings = false, ErrorMessage = "password is required")]
+        /// <summary>Required unless <see cref="Pin"/> is sent.</summary>
         [MaxLength(256)]
-        public string Password { get; init; } = string.Empty;
+        public string? Password { get; init; }
+
+        /// <summary>Login PIN (4-6 digits), used instead of the password.</summary>
+        [RegularExpression(@"^\d{4,6}$", ErrorMessage = "pin must be 4 to 6 digits")]
+        public string? Pin { get; init; }
 
         [MaxLength(128)]
         public string? OneSignalPlayerId { get; init; }
@@ -283,6 +308,28 @@ public sealed class AuthController(IAuthService auth, CurrentUser currentUser) :
     }
 
     public sealed record ChangePasswordResponse(bool PasswordChanged);
+
+    public sealed class LoginOptionsBody
+    {
+        [Required(AllowEmptyStrings = false, ErrorMessage = "identifier is required")]
+        [MaxLength(256)]
+        public string Identifier { get; init; } = string.Empty;
+    }
+
+    public sealed record LoginOptionsResponse(bool HasPin, int PinLength);
+
+    public sealed class SetPinBody
+    {
+        [Required(AllowEmptyStrings = false, ErrorMessage = "currentPassword is required")]
+        [MaxLength(256)]
+        public string? CurrentPassword { get; init; }
+
+        [Required(AllowEmptyStrings = false, ErrorMessage = "pin is required")]
+        [RegularExpression(@"^(\d{4}|\d{6})$", ErrorMessage = "pin must be 4 or 6 digits")]
+        public string? Pin { get; init; }
+    }
+
+    public sealed record SetPinResponse(bool PinSet);
 }
 
 [ApiController]

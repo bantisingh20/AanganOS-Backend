@@ -76,16 +76,22 @@ public sealed class MaintenanceBillingController(IMaintenanceBillingService svc)
         [FromQuery] int? periodMonth,
         [FromQuery] int? page,
         [FromQuery] int? pageSize,
+        [FromQuery] bool? pendingOnly,
         CancellationToken ct)
     {
         var filters = new List<FilterTerm>();
-        AddEquals(filters, "status", status);
+        // "pending_approval" is not a bill status: it means a payment on the bill is waiting for approval.
+        var awaitingApproval = string.Equals(status?.Trim(), "pending_approval", StringComparison.OrdinalIgnoreCase);
+        if (!awaitingApproval)
+        {
+            AddEquals(filters, "status", status);
+        }
         AddEquals(filters, "unitId", unitId);
         AddEquals(filters, "communityId", communityId);
         AddEquals(filters, "periodYear", periodYear);
         AddEquals(filters, "periodMonth", periodMonth);
 
-        var data = await svc.ListBillsAsync(BuildParameters(page, pageSize, sort, filters), communityId, organizationId, ct);
+        var data = await svc.ListBillsAsync(BuildParameters(page, pageSize, sort, filters), communityId, organizationId, pendingOnly == true, awaitingApproval, ct);
         return Ok(ApiResult<PagedData<MaintenanceBillDto>>.Ok(data, string.Empty));
     }
 
@@ -136,7 +142,7 @@ public sealed class MaintenanceBillingController(IMaintenanceBillingService svc)
     public async Task<IActionResult> CreateExpense([FromBody] SaveExpenseBody body, CancellationToken ct)
     {
         var dto = await svc.CreateExpenseAsync(new SaveMaintenanceExpenseRequest(
-            body.CommunityId, body.Direction ?? string.Empty, body.Category!, body.Title!, body.Amount, body.SpentOnUtc, body.Vendor, body.Notes), ct);
+            body.CommunityId, body.Direction ?? string.Empty, body.Category!, body.Title!, body.Amount, body.SpentOnUtc, body.Vendor, body.Notes, body.OrganizationId, body.AttachmentFileIds), ct);
         return Ok(ApiResult<MaintenanceExpenseDto>.Ok(dto, string.Empty));
     }
 
@@ -146,7 +152,7 @@ public sealed class MaintenanceBillingController(IMaintenanceBillingService svc)
     public async Task<IActionResult> UpdateExpense(Guid id, [FromBody] SaveExpenseBody body, CancellationToken ct)
     {
         var dto = await svc.UpdateExpenseAsync(id, new SaveMaintenanceExpenseRequest(
-            body.CommunityId, body.Direction ?? string.Empty, body.Category!, body.Title!, body.Amount, body.SpentOnUtc, body.Vendor, body.Notes), ct);
+            body.CommunityId, body.Direction ?? string.Empty, body.Category!, body.Title!, body.Amount, body.SpentOnUtc, body.Vendor, body.Notes, body.OrganizationId, body.AttachmentFileIds), ct);
         return Ok(ApiResult<MaintenanceExpenseDto>.Ok(dto, string.Empty));
     }
 
@@ -304,7 +310,8 @@ public sealed class MaintenanceBillingController(IMaintenanceBillingService svc)
 
     public sealed class SaveExpenseBody
     {
-        [Required] public Guid CommunityId { get; init; }
+        public Guid? CommunityId { get; init; }
+        public Guid? OrganizationId { get; init; }
         [MaxLength(10)] public string? Direction { get; init; }
         [Required(AllowEmptyStrings = false)] [MaxLength(60)] public string? Category { get; init; }
         [Required(AllowEmptyStrings = false)] [MaxLength(200)] public string? Title { get; init; }
@@ -312,6 +319,8 @@ public sealed class MaintenanceBillingController(IMaintenanceBillingService svc)
         [Required] public DateTime SpentOnUtc { get; init; }
         [MaxLength(200)] public string? Vendor { get; init; }
         [MaxLength(1000)] public string? Notes { get; init; }
+        /// <summary>Files uploaded with owningResourceType=MaintenanceExpense (bills, receipts). Max 10.</summary>
+        [MaxLength(10)] public List<Guid>? AttachmentFileIds { get; init; }
     }
 
     public sealed class RecordPaymentBody

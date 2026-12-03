@@ -103,12 +103,9 @@ public sealed class JwtTokenIssuer(IOptions<JwtSettings> jwt, IOptions<AuthOptio
             claims.Add(new Claim(ClaimNames.ResidentType, request.ResidentType));
         }
 
-        // Unit / household only for residents limited to their own unit.
-        if (request.IsResidentSelfScoped)
-        {
-            Add(claims, ClaimNames.UnitId, request.ResidentUnitId);
-            Add(claims, ClaimNames.HouseholdId, request.HouseholdId);
-        }
+        // Unit / household: always preserve if present so user's personal flat is known for profile/helpdesk/gate
+        Add(claims, ClaimNames.UnitId, request.ResidentUnitId);
+        Add(claims, ClaimNames.HouseholdId, request.HouseholdId);
 
         var token = new JwtSecurityToken(
             issuer: settings.Issuer,

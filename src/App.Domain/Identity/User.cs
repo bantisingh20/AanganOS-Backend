@@ -20,6 +20,12 @@ public class User : PlatformEntity
     /// </summary>
     public string? PasswordHash { get; set; }
 
+    /// <summary>
+    /// Salted hash of the optional 4-6 digit login PIN (an alternative to the password). Null = no PIN.
+    /// Shares the password lockout counter. Never logged.
+    /// </summary>
+    public string? PinHash { get; set; }
+
     /// <summary>Lifecycle state (independent of soft-delete). Auth_Service denies non-Active users.</summary>
     public UserStatus Status { get; set; } = UserStatus.Active;
 

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using App.Infrastructure.Community;
 using App.Application.Abstractions;
 using App.Application.Abstractions.Security;
 using App.Application.Auth;
@@ -9,6 +10,7 @@ using App.Application.Notifications;
 using App.Application.Onboarding;
 using App.Domain.Identity;
 using App.Domain.Residents;
+using App.Infrastructure.Notifications;
 using App.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -96,7 +98,7 @@ public sealed class ResidentOnboardingService(
         if (term.Length > 0) q = q.Where(u => u.UnitNumber.Contains(term));
         q = q.Where(u => !db.HouseholdMembers.IgnoreQueryFilters()
             .Any(h => !h.IsDeleted && h.UnitId == u.Id && h.EndDate == null));
-        return await q.OrderBy(u => u.UnitNumber)
+        return await q.OrderByUnitNumber()
             .Take(MaxUnitResults)
             .Select(u => new PublicUnitDto(u.Id, u.UnitNumber, u.HierarchyNodeId))
             .ToListAsync(cancellationToken);
@@ -112,7 +114,9 @@ public sealed class ResidentOnboardingService(
 
         if (name.Length is 0 or > 256) throw new ValidationException("name", "Your name is required (max 256).");
         if (phone.Length is 0 or > 32) throw new ValidationException("phone", "A phone number is required.");
-        if (!IsValidPin(pin)) throw new ValidationException("pin", "The PIN must be exactly 4 digits.");
+        // The join PIN becomes the login PIN, so it uses the configured PIN length (4 or 6).
+        var pinLength = (await authService.GetLoginOptionsAsync(string.Empty, cancellationToken)).PinLength;
+        if (pin.Length != pinLength || !pin.All(char.IsAsciiDigit)) throw new ValidationException("pin", $"The PIN must be {pinLength} digits.");
         if (request.CommunityId == Guid.Empty) throw new ValidationException("communityId", "Select your community.");
         if (request.UnitId == Guid.Empty) throw new ValidationException("unitId", "Select your unit.");
 
@@ -148,11 +152,14 @@ public sealed class ResidentOnboardingService(
         };
         db.ResidentJoinRequests.Add(joinRequest);
 
-        // Notify the community's admins (users whose roles grant View on JoinRequest). Enqueued on
-        // the same DbContext so it commits with the request row.
-        await NotifyCommunityAdminsAsync(db, notifications, request.CommunityId,
+        // Notify every wing admin and organization admin (plus anyone allowed to approve join
+        // requests). Enqueued on the same DbContext so it commits with the request row.
+        await NotifyApproversAsync(
+            request.CommunityId,
             NotificationTemplateKeys.JoinRequestSubmitted,
-            new Dictionary<string, string> { ["name"] = name, ["unitNumber"] = unit.UnitNumber },
+            new Dictionary<string, string> { ["name"] = name, ["unitNumber"] = await UnitLabelAsync(unit, cancellationToken) },
+            ApprovalRecipients.ActionPayload("join_request", joinRequest.Id, request.CommunityId),
+            JoinRequestResource,
             cancellationToken);
 
         await db.SaveChangesAsync(cancellationToken);
@@ -316,6 +323,16 @@ public sealed class ResidentOnboardingService(
         var backId = await StorePhotoAsync(request.GovtIdBackBase64, request.CommunityId, resident.Id, cancellationToken);
         if (backId is { } bid) resident.GovtIdBackFileId = bid.ToString();
 
+        // The new account waits for verification: tell every wing admin and every organization
+        // admin, with a link to where they approve it. Committed with the account below.
+        await NotifyApproversAsync(
+            request.CommunityId,
+            NotificationTemplateKeys.JoinRequestSubmitted,
+            new Dictionary<string, string> { ["name"] = name, ["unitNumber"] = await UnitLabelAsync(unit, cancellationToken) },
+            ApprovalRecipients.ActionPayload("resident_verify", resident.Id, request.CommunityId),
+            "Resident",
+            cancellationToken);
+
         await db.SaveChangesAsync(cancellationToken);
 
         var login = await authService.IssueSessionForUserAsync(user.Id, cancellationToken);
@@ -373,6 +390,7 @@ public sealed class ResidentOnboardingService(
         {
             Phone = req.Phone,
             PasswordHash = req.PinHash, // already a salted hash of the PIN (not re-hashed)
+            PinHash = req.PinHash,      // so "Login with PIN" works too
             Status = UserStatus.Active,
         };
         db.Users.Add(user);
@@ -510,28 +528,38 @@ public sealed class ResidentOnboardingService(
             r.CreatedAtUtc, r.DecidedAtUtc, r.RejectReason);
     }
 
-    /// <summary>Notify the community's admins (users granted View on JoinRequest in that community).</summary>
-    private static async Task NotifyCommunityAdminsAsync(
-        AppDbContext db, INotificationService notifications, Guid communityId, string templateKey,
-        IReadOnlyDictionary<string, string> placeholders, CancellationToken ct)
+    /// <summary>
+    /// Notify every admin of the wing, every organization admin of its society, and anyone in the
+    /// wing whose role may approve <paramref name="approveResource"/>. One notification each.
+    /// </summary>
+    private async Task NotifyApproversAsync(
+        Guid communityId, string templateKey, IReadOnlyDictionary<string, string> placeholders,
+        string payloadJson, string approveResource, CancellationToken ct)
     {
-        var recipientUserIds = await (
-            from u in db.Users.AsNoTracking()
-            where (u.CommunityId == communityId || u.CommunityId == null) && u.RoleId != null
-            join rp in db.RolePermissions.AsNoTracking() on u.RoleId!.Value equals rp.RoleId
-            join p in db.Permissions.AsNoTracking() on rp.PermissionId equals p.Id
-            where p.ResourceType == JoinRequestResource && p.Action == PermissionAction.View
-            select u.Id)
-            .Distinct()
-            .ToListAsync(ct);
+        var recipients = await ApprovalRecipients.ResolveAsync(
+            db, communityId, approveResource, PermissionAction.Approve, ct);
 
-        foreach (var userId in recipientUserIds)
+        foreach (var userId in recipients)
         {
             await notifications.EnqueueAsync(
-                new NotificationRequest(templateKey, userId, communityId, placeholders), ct);
+                new NotificationRequest(templateKey, userId, communityId, placeholders, payloadJson), ct);
         }
     }
 
-    private static bool IsValidPin(string pin) => pin.Length == 4 && pin.All(char.IsDigit);
+    /// <summary>"A-101": the unit as saved, with the wing code added only when it is missing.</summary>
+    private async Task<string> UnitLabelAsync(App.Domain.Community.Unit unit, CancellationToken ct)
+    {
+        var code = await db.Communities.IgnoreQueryFilters().AsNoTracking()
+            .Where(c => c.Id == unit.CommunityId)
+            .Select(c => c.Code)
+            .FirstOrDefaultAsync(ct);
+        var number = unit.UnitNumber?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(code) || number.StartsWith(code.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return number;
+        }
+        return $"{code.Trim()}-{number}";
+    }
+
 }
 

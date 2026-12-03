@@ -553,6 +553,7 @@ public sealed class UserEntityConfiguration : IEntityTypeConfiguration<User>
         builder.Property(u => u.Email).HasMaxLength(256);
         builder.Property(u => u.Phone).HasMaxLength(32);
         builder.Property(u => u.PasswordHash).HasMaxLength(512);
+        builder.Property(u => u.PinHash).HasMaxLength(512);
         builder.Property(u => u.Status).HasConversion<int>();
 
         builder.HasOne(u => u.Role)

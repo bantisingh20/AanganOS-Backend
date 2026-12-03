@@ -70,6 +70,15 @@ public interface IAuthService
     Task ChangePasswordAsync(Guid userId, ChangePasswordRequest request, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Login screen options for a number: whether the active account has a login PIN (then PIN is
+    /// shown first) and the configured PIN length.
+    /// </summary>
+    Task<LoginOptions> GetLoginOptionsAsync(string identifier, CancellationToken cancellationToken = default);
+
+    /// <summary>Set or change the login PIN (exactly the configured length). The current password is required.</summary>
+    Task SetPinAsync(Guid userId, SetPinRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Register (upsert) a push target for an ALREADY-authenticated user, outside the login flow
     /// (Req 11.1). The mobile app calls this when the OneSignal subscription id becomes available
     /// after login or changes on the device. Idempotent: re-registering the same id refreshes its
@@ -96,7 +105,8 @@ public sealed record LoginRequest(
     string Identifier,
     string Password,
     string? OneSignalPlayerId = null,
-    string? Platform = null);
+    string? Platform = null,
+    string? Pin = null);
 
 /// <summary>
 /// The outcome of a successful login (Req 1.1): the signed token, its lifetime, and the user's
@@ -137,3 +147,8 @@ public sealed record PasswordResetOtpCheck(string Identifier, string Code);
 public sealed record PasswordResetConfirm(string Identifier, string Code, string NewPassword);
 
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
+
+public sealed record SetPinRequest(string CurrentPassword, string Pin);
+
+/// <summary>Login screen options: <paramref name="PinLength"/> is 4 or 6.</summary>
+public sealed record LoginOptions(bool HasPin, int PinLength);

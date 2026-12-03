@@ -21,7 +21,8 @@ public static class PagedQueryExtensions
         Func<T, TResult> projection,
         IPageSizePolicy pageSizePolicy,
         IAsyncQueryExecutor executor,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<IQueryable<T>, IOrderedQueryable<T>>? defaultOrder = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(parameters);
@@ -35,7 +36,7 @@ public static class PagedQueryExtensions
 
         // Shape the query (filter -> search -> sort + deterministic tie-break) once; reuse the
         // filtered-but-unpaged query for the COUNT so both see the same predicate.
-        var filtered = ListQueryBuilder.Apply(source, parameters, config);
+        var filtered = ListQueryBuilder.Apply(source, parameters, config, defaultOrder);
 
         var totalCount = await executor.CountAsync(filtered, cancellationToken);
 

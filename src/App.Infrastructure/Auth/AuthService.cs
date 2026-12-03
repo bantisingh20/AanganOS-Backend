@@ -39,16 +39,19 @@ public sealed class AuthService(
     public async Task<LoginResult> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (string.IsNullOrWhiteSpace(request.Identifier) || string.IsNullOrEmpty(request.Password))
+        // Sign in with the password OR the login PIN (when a PIN is sent it is used instead).
+        var usePin = !string.IsNullOrEmpty(request.Pin);
+        if (string.IsNullOrWhiteSpace(request.Identifier) || (!usePin && string.IsNullOrEmpty(request.Password)))
         {
             throw new UnauthenticatedException("Invalid credentials.");
         }
 
         var identifier = request.Identifier.Trim();
         var user = await FindByIdentifierAsync(identifier, cancellationToken);
+        var secretHash = usePin ? user?.PinHash : user?.PasswordHash;
 
         // Generic failure for a missing user — same error as a wrong password (no enumeration oracle).
-        if (user is null || user.PasswordHash is null || user.Status != UserStatus.Active)
+        if (user is null || secretHash is null || user.Status != UserStatus.Active)
         {
             throw new UnauthenticatedException("Invalid credentials.");
         }
@@ -61,7 +64,8 @@ public sealed class AuthService(
             throw new UnauthenticatedException("Account is temporarily locked. Try again later.");
         }
 
-        if (!passwordHasher.Verify(user.PasswordHash, request.Password))
+        // PIN and password share one failure counter, so the lockout also limits PIN guessing.
+        if (!passwordHasher.Verify(secretHash, usePin ? request.Pin! : request.Password))
         {
             await RegisterFailedAttemptAsync(user, now, cancellationToken);
             throw new UnauthenticatedException("Invalid credentials.");
@@ -86,7 +90,15 @@ public sealed class AuthService(
             ? ((Guid?)null, (string?)null, (string?)null, (Guid?)null)
             : await ResolveResidentInfoAsync(userId, cancellationToken);
 
-        var isResidentSelfScoped = residentUnitId.HasValue;
+        var isAdmin = isSuperAdmin || roleNames.Any(r =>
+            string.Equals(r, CurrentUser.OrganizationAdminRole, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(r, "CommunityAdmin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(r, "SocietyAdmin", StringComparison.OrdinalIgnoreCase) ||
+            r.Contains("Admin", StringComparison.OrdinalIgnoreCase) ||
+            r.Contains("Superadmin", StringComparison.OrdinalIgnoreCase) ||
+            r.Contains("PowerUser", StringComparison.OrdinalIgnoreCase));
+
+        var isResidentSelfScoped = !isAdmin && residentUnitId.HasValue;
 
         var organizationId = user.OrganizationId is { } uo && uo != Guid.Empty
             ? uo
@@ -220,7 +232,15 @@ public sealed class AuthService(
             ? ((Guid?)null, (string?)null, (string?)null, (Guid?)null)
             : await ResolveResidentInfoAsync(user.Id, cancellationToken);
 
-        var isResidentSelfScoped = residentUnitId.HasValue;
+        var isAdmin = isSuperAdmin || roleNames.Any(r =>
+            string.Equals(r, CurrentUser.OrganizationAdminRole, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(r, "CommunityAdmin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(r, "SocietyAdmin", StringComparison.OrdinalIgnoreCase) ||
+            r.Contains("Admin", StringComparison.OrdinalIgnoreCase) ||
+            r.Contains("Superadmin", StringComparison.OrdinalIgnoreCase) ||
+            r.Contains("PowerUser", StringComparison.OrdinalIgnoreCase));
+
+        var isResidentSelfScoped = !isAdmin && residentUnitId.HasValue;
 
         var organizationId = user.OrganizationId is { } uo && uo != Guid.Empty
             ? uo
@@ -536,6 +556,52 @@ public sealed class AuthService(
         await audit.AppendAsync(
             new AuditEntry("PasswordChanged", ResourceType, user.Id.ToString(), CommunityId: null,
                 Detail: "Password reset via OTP."),
+            cancellationToken);
+    }
+
+    public async Task<LoginOptions> GetLoginOptionsAsync(string identifier, CancellationToken cancellationToken = default)
+    {
+        var pinLength = await PinLengthAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(identifier))
+        {
+            return new LoginOptions(false, pinLength);
+        }
+
+        var user = await FindByIdentifierAsync(identifier.Trim(), cancellationToken);
+        return new LoginOptions(user is { PinHash: not null, Status: UserStatus.Active }, pinLength);
+    }
+
+    /// <summary>The configured PIN length: 4 or 6 (Config_Service auth.pin.length, then Auth:PinLength).</summary>
+    private async Task<int> PinLengthAsync(CancellationToken cancellationToken)
+    {
+        var length = await config.GetIntAsync(AuthConfigKeys.PinLength, _auth.PinLength, cancellationToken: cancellationToken);
+        return length == 6 ? 6 : 4;
+    }
+
+    public async Task SetPinAsync(Guid userId, SetPinRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var pin = (request.Pin ?? string.Empty).Trim();
+        var pinLength = await PinLengthAsync(cancellationToken);
+        if (pin.Length != pinLength || !pin.All(char.IsAsciiDigit))
+        {
+            throw new ValidationException("pin", $"The PIN must be {pinLength} digits.");
+        }
+
+        var user = await db.Users.FirstOrDefaultAsync(u => u.Id == userId, cancellationToken)
+            ?? throw new UnauthenticatedException("Invalid credentials.");
+
+        if (user.PasswordHash is null || !passwordHasher.Verify(user.PasswordHash, request.CurrentPassword ?? string.Empty))
+        {
+            throw new ValidationException("currentPassword", "The current password is incorrect.");
+        }
+
+        user.PinHash = passwordHasher.Hash(pin);
+        await db.SaveChangesAsync(cancellationToken);
+
+        await audit.AppendAsync(
+            new AuditEntry("PinChanged", ResourceType, user.Id.ToString(), CommunityId: null,
+                Detail: "Login PIN set by the user."),
             cancellationToken);
     }
 

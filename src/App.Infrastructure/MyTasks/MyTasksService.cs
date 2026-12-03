@@ -26,33 +26,41 @@ public sealed class MyTasksService(
     public async Task<IReadOnlyList<MyTaskSummaryItem>> GetSummaryAsync(CancellationToken cancellationToken = default)
     {
         var items = new List<MyTaskSummaryItem>();
-        var isResident = currentUser.IsResident;
+        var isResident = currentUser.IsResident || currentUser.UnitId.HasValue;
+        var myUnitId = currentUser.UnitId;
 
         if (isResident)
         {
             var walkIns = await db.Visitors.AsNoTracking()
-                .CountAsync(v => v.Status == DomainVisitorStatuses.Pending, cancellationToken);
+                .Where(v => v.Status == DomainVisitorStatuses.Pending && (myUnitId == null || v.UnitId == myUnitId))
+                .CountAsync(cancellationToken);
             if (walkIns > 0)
             {
                 items.Add(new MyTaskSummaryItem(MyTaskTypes.WalkInApproval, "Walk-ins to approve", walkIns, "warning"));
             }
 
             var parcels = await db.Parcels.AsNoTracking()
-                .CountAsync(p => p.Status == DomainParcelStatuses.ReadyForPickup, cancellationToken);
+                .Where(p => p.Status == DomainParcelStatuses.ReadyForPickup && (myUnitId == null || p.UnitId == myUnitId))
+                .CountAsync(cancellationToken);
             if (parcels > 0)
             {
                 items.Add(new MyTaskSummaryItem(MyTaskTypes.ParcelPickup, "Parcels to collect", parcels, "info"));
             }
 
-            var dueCutoff = clock.UtcNow.AddDays(await ReminderDaysAsync(cancellationToken));
-            var pendingBillIds = await PendingPaymentBillIdsAsync(cancellationToken);
-            var dues = await db.MaintenanceBills.AsNoTracking()
-                .CountAsync(b => (b.Status == DomainBillStatuses.Unpaid || b.Status == DomainBillStatuses.PartiallyPaid)
-                    && (b.DueDateUtc == null || b.DueDateUtc <= dueCutoff)
-                    && !pendingBillIds.Contains(b.Id), cancellationToken);
-            if (dues > 0)
+            if (myUnitId.HasValue)
             {
-                items.Add(new MyTaskSummaryItem(MyTaskTypes.MaintenanceDue, "Maintenance dues to pay", dues, "warning"));
+                var dueCutoff = clock.UtcNow.AddDays(await ReminderDaysAsync(cancellationToken));
+                var pendingBillIds = await PendingPaymentBillIdsAsync(cancellationToken);
+                var dues = await db.MaintenanceBills.AsNoTracking()
+                    .Where(b => (b.Status == DomainBillStatuses.Unpaid || b.Status == DomainBillStatuses.PartiallyPaid)
+                        && (b.DueDateUtc == null || b.DueDateUtc <= dueCutoff)
+                        && b.UnitId == myUnitId.Value
+                        && !pendingBillIds.Contains(b.Id))
+                    .CountAsync(cancellationToken);
+                if (dues > 0)
+                {
+                    items.Add(new MyTaskSummaryItem(MyTaskTypes.MaintenanceDue, "Maintenance dues to pay", dues, "warning"));
+                }
             }
 
             var kyc = await MyKycPendingCountAsync(cancellationToken);
@@ -127,14 +135,15 @@ public sealed class MyTasksService(
     {
         var cards = new List<MyTaskCard>();
         var all = string.IsNullOrWhiteSpace(type) || string.Equals(type, "all", StringComparison.OrdinalIgnoreCase);
-        var isResident = currentUser.IsResident;
+        var isResident = currentUser.IsResident || currentUser.UnitId.HasValue;
+        var myUnitId = currentUser.UnitId;
 
         bool want(string t) => all || string.Equals(type, t, StringComparison.OrdinalIgnoreCase);
 
         if (isResident && want(MyTaskTypes.WalkInApproval))
         {
             var rows = await db.Visitors.AsNoTracking()
-                .Where(v => v.Status == DomainVisitorStatuses.Pending)
+                .Where(v => v.Status == DomainVisitorStatuses.Pending && (myUnitId == null || v.UnitId == myUnitId))
                 .OrderByDescending(v => v.CreatedAtUtc).Take(50)
                 .Select(v => new { v.Id, v.Name, v.Category, v.Phone, v.Status })
                 .ToListAsync(cancellationToken);
@@ -145,7 +154,7 @@ public sealed class MyTasksService(
         if (isResident && want(MyTaskTypes.ParcelPickup))
         {
             var rows = await db.Parcels.AsNoTracking()
-                .Where(p => p.Status == DomainParcelStatuses.ReadyForPickup)
+                .Where(p => p.Status == DomainParcelStatuses.ReadyForPickup && (myUnitId == null || p.UnitId == myUnitId))
                 .OrderByDescending(p => p.ReceivedAtUtc).Take(50)
                 .Select(p => new { p.Id, p.TrackingNumber, p.Provider, p.ReceivedAtUtc, p.Status })
                 .ToListAsync(cancellationToken);
@@ -153,13 +162,14 @@ public sealed class MyTasksService(
                 MyTaskTypes.ParcelPickup, p.Id.ToString(), p.Provider, p.TrackingNumber, null, null, p.ReceivedAtUtc, p.Status)));
         }
 
-        if (isResident && want(MyTaskTypes.MaintenanceDue))
+        if (myUnitId.HasValue && want(MyTaskTypes.MaintenanceDue))
         {
             var dueCutoff = clock.UtcNow.AddDays(await ReminderDaysAsync(cancellationToken));
             var pendingBillIds = await PendingPaymentBillIdsAsync(cancellationToken);
             var rows = await db.MaintenanceBills.AsNoTracking()
                 .Where(b => (b.Status == DomainBillStatuses.Unpaid || b.Status == DomainBillStatuses.PartiallyPaid)
                     && (b.DueDateUtc == null || b.DueDateUtc <= dueCutoff)
+                    && b.UnitId == myUnitId.Value
                     && !pendingBillIds.Contains(b.Id))
                 .OrderBy(b => b.DueDateUtc).Take(50)
                 .Select(b => new { b.Id, b.PeriodYear, b.PeriodMonth, b.Amount, b.AmountPaid, b.DueDateUtc, b.Status })
@@ -236,14 +246,37 @@ public sealed class MyTasksService(
         if (want(MyTaskTypes.PendingPaymentApproval)
             && await authorizationGuard.HasPermissionAsync(PermissionAction.Approve, "MaintenancePayment", cancellationToken))
         {
-            var rows = await db.MaintenancePayments.AsNoTracking()
-                .Where(p => p.Status == DomainPaymentStatuses.PendingApproval)
-                .OrderBy(p => p.PaidAtUtc).Take(50)
-                .Select(p => new { p.Id, p.Amount, p.Method, p.Reference, p.PaidAtUtc, p.Status })
+            var rows = await (
+                from p in db.MaintenancePayments.AsNoTracking()
+                where p.Status == DomainPaymentStatuses.PendingApproval
+                join u in db.Units.AsNoTracking() on p.UnitId equals u.Id into uG
+                from u in uG.DefaultIfEmpty()
+                join c in db.Communities.AsNoTracking() on p.CommunityId equals c.Id into cG
+                from c in cG.DefaultIfEmpty()
+                orderby p.PaidAtUtc descending
+                select new
+                {
+                    p.Id,
+                    p.Amount,
+                    p.Method,
+                    p.Reference,
+                    p.PaidAtUtc,
+                    p.Status,
+                    UnitNumber = u != null ? u.UnitNumber : null,
+                    CommunityName = c != null ? c.Name : null,
+                })
+                .Take(50)
                 .ToListAsync(cancellationToken);
+
             cards.AddRange(rows.Select(p => new MyTaskCard(
-                MyTaskTypes.PendingPaymentApproval, p.Id.ToString(), $"Payment {p.Amount}", p.Method,
-                p.Reference, p.Amount, p.PaidAtUtc, p.Status)));
+                MyTaskTypes.PendingPaymentApproval,
+                p.Id.ToString(),
+                $"Unit {p.UnitNumber ?? "Flat"} - Payment {p.Amount:N0}",
+                $"Method: {p.Method}{(string.IsNullOrWhiteSpace(p.Reference) ? "" : $" | Ref: {p.Reference}")}",
+                p.CommunityName,
+                p.Amount,
+                p.PaidAtUtc,
+                p.Status)));
         }
 
         if (want(MyTaskTypes.OverdueBill)

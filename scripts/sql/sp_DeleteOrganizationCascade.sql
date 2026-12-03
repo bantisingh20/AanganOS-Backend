@@ -153,7 +153,7 @@ BEGIN
         -- Maintenance & Billing
         DELETE FROM dbo.MaintenancePayments WHERE MaintenanceBillId IN (SELECT Id FROM @MaintenanceBillIds) OR CommunityId IN (SELECT Id FROM @CommunityIds);
         DELETE FROM dbo.MaintenanceBills WHERE CommunityId IN (SELECT Id FROM @CommunityIds);
-        DELETE FROM dbo.MaintenanceExpenses WHERE CommunityId IN (SELECT Id FROM @CommunityIds);
+        DELETE FROM dbo.MaintenanceExpenses WHERE CommunityId IN (SELECT Id FROM @CommunityIds) OR OrganizationId = @OrganizationId;
         DELETE FROM dbo.MaintenanceCharges WHERE UnitId IN (SELECT Id FROM @UnitIds) OR CommunityId IN (SELECT Id FROM @CommunityIds);
         DELETE FROM dbo.MaintenancePlans WHERE AssetId IN (SELECT Id FROM @AssetIds) OR CommunityId IN (SELECT Id FROM @CommunityIds);
 

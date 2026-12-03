@@ -12,6 +12,10 @@ public static class MaintenanceLedgerDirections
 
 public class MaintenanceExpense : TenantOwnedEntity
 {
+    public Guid? OrganizationId { get; set; }
+
+    public string? Scope { get; set; }
+
     public string Direction { get; set; } = MaintenanceLedgerDirections.Debit;
 
     public string Category { get; set; } = string.Empty;
@@ -25,4 +29,5 @@ public class MaintenanceExpense : TenantOwnedEntity
     public string Vendor { get; set; } = string.Empty;
 
     public string Notes { get; set; } = string.Empty;
+
 }

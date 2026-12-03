@@ -1,7 +1,9 @@
 using App.Application.Notifications;
+using App.Application.Abstractions.Security;
 using App.Application.Config;
 using App.Application.Messaging;
 using App.Application.Notifications;
+using App.Domain.Identity;
 using App.Domain.Notifications;
 using App.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -206,4 +208,84 @@ public sealed class NotificationService(
         return rows.FirstOrDefault(t => t.CommunityId == communityId)
                ?? rows.FirstOrDefault(t => t.CommunityId == null);
     }
+}
+
+/// <summary>
+/// Who must act on something raised in a wing (a new resident account, a submitted maintenance
+/// payment): EVERY admin of that wing and EVERY organization admin of its society (a wing or a
+/// society can have several), plus anyone in the wing whose role grants the given permission.
+///
+/// <para>Called by anonymous sign-up and by residents, so all reads ignore the data filters (which
+/// would otherwise hide admin users from them) and check soft-delete themselves.</para>
+/// </summary>
+internal static class ApprovalRecipients
+{
+    public const string CommunityAdminRole = "CommunityAdmin";
+    public const string SocietyAdminRole = "SocietyAdmin";
+
+    public static async Task<List<Guid>> ResolveAsync(
+        AppDbContext db,
+        Guid communityId,
+        string? permissionResource,
+        PermissionAction permissionAction,
+        CancellationToken cancellationToken)
+    {
+        var organizationId = await db.Communities.AsNoTracking().IgnoreQueryFilters()
+            .Where(c => c.Id == communityId)
+            .Select(c => (Guid?)c.OrganizationId)
+            .FirstOrDefaultAsync(cancellationToken);
+        if (organizationId == Guid.Empty)
+        {
+            organizationId = null;
+        }
+
+        var orgCommunityIds = organizationId is { } orgId
+            ? await db.Communities.AsNoTracking().IgnoreQueryFilters()
+                .Where(c => c.OrganizationId == orgId && !c.IsDeleted)
+                .Select(c => c.Id)
+                .ToListAsync(cancellationToken)
+            : new List<Guid>();
+
+        var activeUsers = db.Users.AsNoTracking().IgnoreQueryFilters()
+            .Where(u => !u.IsDeleted && u.Status == UserStatus.Active && u.RoleId != null);
+
+        // All wing admins of this wing + all organization admins of this society.
+        var adminIds = await (
+            from u in activeUsers
+            join r in db.Roles.AsNoTracking().IgnoreQueryFilters() on u.RoleId!.Value equals r.Id
+            where ((r.Name == CommunityAdminRole || r.Name == SocietyAdminRole) && u.CommunityId == communityId)
+               || (r.Name == CurrentUser.OrganizationAdminRole
+                   && ((organizationId != null && u.OrganizationId == organizationId)
+                       || (u.CommunityId != null && orgCommunityIds.Contains(u.CommunityId.Value))))
+            select u.Id)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        if (string.IsNullOrEmpty(permissionResource))
+        {
+            return adminIds;
+        }
+
+        // Anyone else in the wing whose role is allowed to act on it (e.g. a treasurer).
+        var permittedIds = await (
+            from u in activeUsers
+            where u.CommunityId == communityId
+            join rp in db.RolePermissions.AsNoTracking().IgnoreQueryFilters() on u.RoleId!.Value equals rp.RoleId
+            join p in db.Permissions.AsNoTracking().IgnoreQueryFilters() on rp.PermissionId equals p.Id
+            where p.ResourceType == permissionResource && p.Action == permissionAction
+            select u.Id)
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        return adminIds.Union(permittedIds).ToList();
+    }
+
+    /// <summary>Push/inbox payload that tells the apps which screen lets the admin act on it.</summary>
+    public static string ActionPayload(string type, Guid id, Guid communityId) =>
+        System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+        {
+            ["type"] = type,
+            ["id"] = id.ToString(),
+            ["communityId"] = communityId.ToString(),
+        });
 }

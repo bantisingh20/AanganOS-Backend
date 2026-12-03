@@ -246,7 +246,8 @@ public sealed class UnitService(
         }
 
         var paged = await source.ToPagedResultAsync(
-            parameters, QueryConfig, ToDto, pageSizePolicy, executor, cancellationToken);
+            parameters, QueryConfig, ToDto, pageSizePolicy, executor, cancellationToken,
+            defaultOrder: q => q.OrderByUnitNumber());
 
         var names = await ResolveCommunityOrgNamesAsync(
             db, paged.Items.Select(u => u.CommunityId), cancellationToken);
@@ -441,4 +442,53 @@ public sealed class UnitService(
             throw new ValidationException("hierarchyNodeId", "The hierarchy node must belong to the same community.");
         }
     }
+}
+
+/// <summary>
+/// The one order for units everywhere: wing, then number as a number, so A-101, A-102 … A-1001,
+/// then B-101 (never A-1001 before A-201, never a random order).
+/// </summary>
+internal static class UnitOrdering
+{
+    /// <summary>
+    /// SQL-side order: first character (the wing letter in "A-101"), then length, then the text.
+    /// Same-length numbers sort as numbers ("A-99" before "A-101" before "A-1001").
+    /// </summary>
+    public static IOrderedQueryable<Unit> OrderByUnitNumber(this IQueryable<Unit> source) =>
+        source.OrderBy(u => u.UnitNumber.Substring(0, 1))
+            .ThenBy(u => u.UnitNumber.Length)
+            .ThenBy(u => u.UnitNumber);
+
+    /// <summary>In-memory natural compare: digit runs compare by value, the rest by text (case-insensitive).</summary>
+    public static int Compare(string? a, string? b)
+    {
+        a ??= string.Empty;
+        b ??= string.Empty;
+        int i = 0, j = 0;
+        while (i < a.Length && j < b.Length)
+        {
+            if (char.IsDigit(a[i]) && char.IsDigit(b[j]))
+            {
+                int si = i, sj = j;
+                while (i < a.Length && char.IsDigit(a[i])) i++;
+                while (j < b.Length && char.IsDigit(b[j])) j++;
+                var na = a[si..i].TrimStart('0');
+                var nb = b[sj..j].TrimStart('0');
+                var c = na.Length != nb.Length ? na.Length.CompareTo(nb.Length) : string.CompareOrdinal(na, nb);
+                if (c != 0) return c;
+            }
+            else
+            {
+                var c = char.ToUpperInvariant(a[i]).CompareTo(char.ToUpperInvariant(b[j]));
+                if (c != 0) return c;
+                i++;
+                j++;
+            }
+        }
+
+        return (a.Length - i).CompareTo(b.Length - j);
+    }
+
+    /// <summary>Comparer form of <see cref="Compare"/> for OrderBy/ThenBy.</summary>
+    public static readonly IComparer<string?> Comparer = Comparer<string?>.Create(Compare);
 }

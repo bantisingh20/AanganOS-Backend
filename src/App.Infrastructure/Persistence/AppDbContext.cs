@@ -231,6 +231,10 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, CurrentUser cu
             {
                 ApplyAnnouncementFilter(modelBuilder);
             }
+            else if (clrType == typeof(Domain.MaintenanceBilling.MaintenanceExpense))
+            {
+                ApplyExpenseFilter(modelBuilder);
+            }
             else if (typeof(TenantOwnedEntity).IsAssignableFrom(clrType))
             {
                 var hasUnitScope = typeof(IUnitScoped).IsAssignableFrom(clrType);
@@ -262,6 +266,13 @@ public class AppDbContext(DbContextOptions<AppDbContext> options, CurrentUser cu
 
     private void ApplyAnnouncementFilter(ModelBuilder modelBuilder) =>
         modelBuilder.Entity<Announcement>().HasQueryFilter(e =>
+            !e.IsDeleted &&
+            (IsSuperAdmin ||
+             (_currentUser.OrganizationId != null && e.OrganizationId == _currentUser.OrganizationId && (e.CommunityId == Guid.Empty || _currentUser.AccessibleCommunityIds.Contains(e.CommunityId))) ||
+             _currentUser.AccessibleCommunityIds.Contains(e.CommunityId)));
+
+    private void ApplyExpenseFilter(ModelBuilder modelBuilder) =>
+        modelBuilder.Entity<Domain.MaintenanceBilling.MaintenanceExpense>().HasQueryFilter(e =>
             !e.IsDeleted &&
             (IsSuperAdmin ||
              (_currentUser.OrganizationId != null && e.OrganizationId == _currentUser.OrganizationId && (e.CommunityId == Guid.Empty || _currentUser.AccessibleCommunityIds.Contains(e.CommunityId))) ||

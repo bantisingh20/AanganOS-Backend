@@ -127,7 +127,7 @@ public sealed class UnitBulkService(
         // Tenant-filtered + AsNoTracking read, capped to the configured maximum (Req 21.4, 65.2).
         // Project only the exported columns; never materialize the whole entity graph.
         var units = await db.Units.AsNoTracking()
-            .OrderBy(u => u.UnitNumber)
+            .OrderByUnitNumber()
             .Take(_bulk.MaxRowsPerOperation)
             .Select(u => new
             {

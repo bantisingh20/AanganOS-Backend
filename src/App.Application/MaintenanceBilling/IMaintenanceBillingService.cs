@@ -13,7 +13,7 @@ public interface IMaintenanceBillingService
 
     Task<GenerateBillsResult> GenerateBillsAsync(GenerateBillsRequest request, CancellationToken cancellationToken = default);
 
-    Task<PagedData<MaintenanceBillDto>> ListBillsAsync(ListQueryParameters parameters, Guid? communityId = null, Guid? organizationId = null, CancellationToken cancellationToken = default);
+    Task<PagedData<MaintenanceBillDto>> ListBillsAsync(ListQueryParameters parameters, Guid? communityId = null, Guid? organizationId = null, bool pendingOnly = false, bool awaitingApprovalOnly = false, CancellationToken cancellationToken = default);
 
     Task<MaintenanceBillDto?> GetBillAsync(Guid billId, CancellationToken cancellationToken = default);
 

@@ -25,11 +25,16 @@ public static class ListQueryBuilder
     private static readonly MethodInfo StringStartsWith =
         typeof(string).GetMethod(nameof(string.StartsWith), [typeof(string)])!;
 
-    /// <summary>Apply filters, then search, then ordering (with deterministic tie-break).</summary>
+    /// <summary>
+    /// Apply filters, then search, then ordering (with deterministic tie-break). When the client asks
+    /// for no sort, <paramref name="defaultOrder"/> (if given) orders the rows, e.g. units by wing and
+    /// number; the tie-break still follows it so paging stays stable.
+    /// </summary>
     public static IQueryable<T> Apply<T>(
         IQueryable<T> source,
         ListQueryParameters parameters,
-        ListQueryConfiguration<T> config)
+        ListQueryConfiguration<T> config,
+        Func<IQueryable<T>, IOrderedQueryable<T>>? defaultOrder = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(parameters);
@@ -37,7 +42,7 @@ public static class ListQueryBuilder
 
         source = ApplyFilters(source, parameters.Filters, config);
         source = ApplySearch(source, parameters.Search, config);
-        source = ApplyOrdering(source, parameters.Sort, config);
+        source = ApplyOrdering(source, parameters.Sort, config, defaultOrder);
         return source;
     }
 
@@ -167,9 +172,10 @@ public static class ListQueryBuilder
     private static IQueryable<T> ApplyOrdering<T>(
         IQueryable<T> source,
         IReadOnlyList<SortField> sorts,
-        ListQueryConfiguration<T> config)
+        ListQueryConfiguration<T> config,
+        Func<IQueryable<T>, IOrderedQueryable<T>>? defaultOrder = null)
     {
-        IOrderedQueryable<T>? ordered = null;
+        IOrderedQueryable<T>? ordered = sorts.Count == 0 && defaultOrder is not null ? defaultOrder(source) : null;
 
         foreach (var sort in sorts)
         {

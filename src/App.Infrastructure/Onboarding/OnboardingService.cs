@@ -1,4 +1,5 @@
 using App.Application.Abstractions.Security;
+using App.Infrastructure.Community;
 using System.Globalization;
 using App.Application.Abstractions;
 using App.Application.Auth;
@@ -216,7 +217,7 @@ public sealed class OnboardingService(
         // Attach to the first generated unit in this wing, if any.
         var firstUnitId = await db.Units.IgnoreQueryFilters()
             .Where(u => u.CommunityId == communityId && !u.IsDeleted)
-            .OrderBy(u => u.UnitNumber)
+            .OrderByUnitNumber()
             .Select(u => (Guid?)u.Id)
             .FirstOrDefaultAsync(cancellationToken);
 

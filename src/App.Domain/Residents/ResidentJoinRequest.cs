@@ -24,7 +24,7 @@ public class ResidentJoinRequest : TenantOwnedEntity
     /// <summary>The phone number the requester will log in with (the identifier). Required.</summary>
     public string Phone { get; set; } = string.Empty;
 
-    /// <summary>Salted hash of the 4-digit login PIN. Never the plaintext PIN. Required.</summary>
+    /// <summary>Salted hash of the login PIN (4 or 6 digits). Never the plaintext PIN. Required.</summary>
     public string PinHash { get; set; } = string.Empty;
 
     /// <summary>Lifecycle status: <c>pending</c> | <c>approved</c> | <c>rejected</c>.</summary>

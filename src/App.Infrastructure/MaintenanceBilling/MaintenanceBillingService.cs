@@ -38,6 +38,10 @@ public sealed class MaintenanceBillingService(
     private const string DomainPendingApproval = "pending_approval";
     private const string DomainApproved = "approved";
     private const string DomainRejected = "rejected";
+    private const string SocietyAdminRole = "SocietyAdmin";
+    private const string CommonSocietyLabel = "Common Society";
+    private const string ScopeWing = "Wing";
+    private const string ScopeSociety = "Society";
 
     private static readonly ListQueryConfiguration<DomainMaintenanceBill> BillQueryConfig =
         new ListQueryConfiguration<DomainMaintenanceBill>()
@@ -260,6 +264,9 @@ public sealed class MaintenanceBillingService(
                     OrganizationName = names.TryGetValue(c.CommunityId, out var nc2) ? nc2.Organization : null
                 };
             })
+            // Unit order (wing, then flat number); the client shows the list as returned.
+            .OrderBy(c => c.CommunityName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(c => c.UnitNumber, App.Infrastructure.Community.UnitOrdering.Comparer)
             .ToList();
     }
 
@@ -350,7 +357,7 @@ public sealed class MaintenanceBillingService(
                 u.UnitNumber,
                 nameByUnit.TryGetValue(u.Id, out var n) ? n : "",
                 byUnit[u.Id]))
-            .OrderBy(d => d.UnitNumber, StringComparer.Ordinal)
+            .OrderBy(d => d.UnitNumber, App.Infrastructure.Community.UnitOrdering.Comparer)
             .ToList();
     }
 
@@ -377,10 +384,18 @@ public sealed class MaintenanceBillingService(
         var bills = db.MaintenanceBills.AsNoTracking().AsQueryable();
         var expenseQuery = db.MaintenanceExpenses.AsNoTracking().AsQueryable();
 
+        // Society-level (common) ledger entries have CommunityId = Guid.Empty and carry the
+        // OrganizationId. They belong in a society view, but not in a single-wing view.
+        var societyOrgId = (communityId is null || communityId.Value == Guid.Empty)
+            && organizationId.HasValue && organizationId.Value != Guid.Empty
+                ? organizationId
+                : null;
+
         if (scopedCommunityIds != null)
         {
             bills = bills.Where(b => scopedCommunityIds.Contains(b.CommunityId));
-            expenseQuery = expenseQuery.Where(e => scopedCommunityIds.Contains(e.CommunityId));
+            expenseQuery = expenseQuery.Where(e => scopedCommunityIds.Contains(e.CommunityId)
+                || (societyOrgId != null && e.CommunityId == Guid.Empty && e.OrganizationId == societyOrgId));
         }
 
         var perCommunity = await bills
@@ -396,6 +411,7 @@ public sealed class MaintenanceBillingService(
             .ToListAsync(cancellationToken);
 
         var ledgerByCommunity = await expenseQuery
+            .Where(e => e.CommunityId != Guid.Empty)
             .GroupBy(e => e.CommunityId)
             .Select(g => new
             {
@@ -404,6 +420,16 @@ public sealed class MaintenanceBillingService(
                 Received = g.Sum(e => e.Direction == "credit" ? e.Amount : 0m),
             })
             .ToDictionaryAsync(x => x.CommunityId, x => x, cancellationToken);
+
+        var societyLedger = await expenseQuery
+            .Where(e => e.CommunityId == Guid.Empty)
+            .GroupBy(_ => 1)
+            .Select(g => new
+            {
+                Spent = g.Sum(e => e.Direction == "credit" ? 0m : e.Amount),
+                Received = g.Sum(e => e.Direction == "credit" ? e.Amount : 0m),
+            })
+            .FirstOrDefaultAsync(cancellationToken);
 
         var allCommunityIds = perCommunity.Select(x => x.CommunityId)
             .Union(ledgerByCommunity.Keys);
@@ -436,11 +462,103 @@ public sealed class MaintenanceBillingService(
             .ThenBy(x => x.CommunityName, StringComparer.Ordinal)
             .ToList();
 
+        // Show the society-level ledger as its own row so its spend is counted in the totals.
+        if (societyLedger is not null && (societyLedger.Spent != 0m || societyLedger.Received != 0m))
+        {
+            string orgName = string.Empty;
+            if (societyOrgId is { } so)
+            {
+                orgName = await db.Organizations.AsNoTracking().IgnoreQueryFilters()
+                    .Where(o => o.Id == so)
+                    .Select(o => o.Name)
+                    .FirstOrDefaultAsync(cancellationToken) ?? string.Empty;
+            }
+
+            byCommunity.Add(new MaintenanceCollectionByCommunityDto(
+                Guid.Empty, CommonSocietyLabel, orgName, 0m, 0m, societyLedger.Spent, societyLedger.Received));
+        }
+
         var totalCollected = perCommunity.Sum(x => x.Collected);
-        var totalReceived = ledgerByCommunity.Values.Sum(x => x.Received);
+        var totalReceived = ledgerByCommunity.Values.Sum(x => x.Received) + (societyLedger?.Received ?? 0m);
         var totalOutstanding = perCommunity.Sum(x => x.Outstanding);
         var paidCount = perCommunity.Sum(x => x.PaidCount);
         var unpaidCount = perCommunity.Sum(x => x.UnpaidCount);
+
+        // Pending dues month by month (unpaid and partly paid bills), newest month first.
+        var byMonth = (await bills
+            .Where(b => b.Status == DomainMaintenanceBillStatuses.Unpaid || b.Status == DomainMaintenanceBillStatuses.PartiallyPaid)
+            .GroupBy(b => new { b.PeriodYear, b.PeriodMonth })
+            .Select(g => new
+            {
+                g.Key.PeriodYear,
+                g.Key.PeriodMonth,
+                BillCount = g.Count(),
+                UnitCount = g.Select(b => b.UnitId).Distinct().Count(),
+                Billed = g.Sum(b => b.Amount),
+                Pending = g.Sum(b => b.Amount - b.AmountPaid),
+            })
+            .ToListAsync(cancellationToken))
+            .OrderByDescending(x => x.PeriodYear)
+            .ThenByDescending(x => x.PeriodMonth)
+            .Select(x => new MaintenancePendingByMonthDto(x.PeriodYear, x.PeriodMonth, x.BillCount, x.UnitCount, x.Billed, x.Pending))
+            .ToList();
+
+        // Overall pending per unit (e.g. A-101: 9000), highest first.
+        var unitTotals = await bills
+            .Where(b => b.UnitId != null
+                && (b.Status == DomainMaintenanceBillStatuses.Unpaid || b.Status == DomainMaintenanceBillStatuses.PartiallyPaid))
+            .GroupBy(b => new { UnitId = b.UnitId!.Value, b.CommunityId })
+            .Select(g => new
+            {
+                g.Key.UnitId,
+                g.Key.CommunityId,
+                BillCount = g.Count(),
+                OldestPeriod = g.Min(b => b.PeriodYear * 100 + b.PeriodMonth),
+                Billed = g.Sum(b => b.Amount),
+                Pending = g.Sum(b => b.Amount - b.AmountPaid),
+            })
+            .ToListAsync(cancellationToken);
+        var unitNumbers = await ResolveUnitNumbersAsync(unitTotals.Select(x => x.UnitId), cancellationToken);
+        var unitCommunityIds = unitTotals.Select(x => x.CommunityId).Distinct().ToList();
+        var unitCommunityCodes = await App.Infrastructure.Community.UnitService.ResolveCommunityCodesAsync(db, unitCommunityIds, cancellationToken);
+        var unitCommunityNames = await App.Infrastructure.Community.UnitService.ResolveCommunityOrgNamesAsync(db, unitCommunityIds, cancellationToken);
+        // Who lives in each flat: current household members (no end date), owner first.
+        var pendingUnitIds = unitTotals.Select(x => x.UnitId).Distinct().ToList();
+        var unitResidents = await (
+            from hm in db.HouseholdMembers.AsNoTracking()
+            where hm.UnitId != null && pendingUnitIds.Contains(hm.UnitId.Value) && hm.EndDate == null
+            join r in db.Residents.AsNoTracking() on hm.ResidentId equals r.Id
+            select new { UnitId = hm.UnitId!.Value, r.Id, r.Name, r.PhotoFileId, r.ResidentType, hm.StartDate })
+            .ToListAsync(cancellationToken);
+        var residentsByUnit = unitResidents
+            .Where(x => !string.IsNullOrWhiteSpace(x.Name))
+            .GroupBy(x => x.UnitId)
+            .ToDictionary(
+                g => g.Key,
+                g => g.GroupBy(x => x.Id).Select(d => d.First())
+                    .OrderByDescending(x => string.Equals(x.ResidentType, "Owner", StringComparison.OrdinalIgnoreCase))
+                    .ThenBy(x => x.StartDate)
+                    .ToList());
+
+        var byUnit = unitTotals
+            .Select(x => new MaintenancePendingByUnitDto(
+                x.UnitId,
+                unitNumbers.GetValueOrDefault(x.UnitId) ?? string.Empty,
+                unitCommunityCodes.GetValueOrDefault(x.CommunityId),
+                x.CommunityId,
+                unitCommunityNames.TryGetValue(x.CommunityId, out var cn) ? cn.Community : string.Empty,
+                x.BillCount,
+                x.OldestPeriod / 100,
+                x.OldestPeriod % 100,
+                x.Billed,
+                x.Pending,
+                residentsByUnit.TryGetValue(x.UnitId, out var rs) ? rs[0].Name : null,
+                rs is { Count: > 0 } ? rs[0].PhotoFileId : null,
+                rs is { Count: > 1 } ? rs.Count - 1 : 0))
+            // Unit order (wing, then flat number), the same as everywhere else.
+            .OrderBy(x => x.CommunityName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(x => x.UnitNumber, App.Infrastructure.Community.UnitOrdering.Comparer)
+            .ToList();
 
         return new MaintenanceCollectionSummaryDto(
             totalCollected,
@@ -448,7 +566,9 @@ public sealed class MaintenanceBillingService(
             paidCount,
             unpaidCount,
             byCommunity,
-            totalReceived);
+            totalReceived,
+            byMonth,
+            byUnit);
     }
 
     public async Task<IReadOnlyList<MaintenanceExpenseDto>> ListExpensesAsync(Guid? communityId, Guid? organizationId = null, CancellationToken cancellationToken = default)
@@ -466,27 +586,44 @@ public sealed class MaintenanceBillingService(
         }
         else if (organizationId.HasValue && organizationId.Value != Guid.Empty)
         {
-            var commIds = await db.Communities.AsNoTracking()
+            var commIds = await db.Communities.AsNoTracking().IgnoreQueryFilters()
                 .Where(c => c.OrganizationId == organizationId.Value)
                 .Select(c => c.Id)
                 .ToListAsync(cancellationToken);
-            query = query.Where(e => commIds.Contains(e.CommunityId));
+            query = query.Where(e => (e.OrganizationId == organizationId.Value && e.CommunityId == Guid.Empty) || commIds.Contains(e.CommunityId));
         }
 
         var rows = await query
             .OrderByDescending(e => e.SpentOnUtc)
             .ToListAsync(cancellationToken);
 
+        var commIdsToResolve = rows.Where(e => e.CommunityId != Guid.Empty).Select(e => e.CommunityId).Distinct().ToList();
         var names = await App.Infrastructure.Community.UnitService.ResolveCommunityOrgNamesAsync(
-            db, rows.Select(e => e.CommunityId).Distinct(), cancellationToken);
+            db, commIdsToResolve, cancellationToken);
+
+        var orgIdsToResolve = rows.Where(e => e.OrganizationId.HasValue).Select(e => e.OrganizationId!.Value).Distinct().ToList();
+        var orgNames = await db.Organizations.AsNoTracking().IgnoreQueryFilters()
+            .Where(o => orgIdsToResolve.Contains(o.Id))
+            .ToDictionaryAsync(o => o.Id, o => o.Name, cancellationToken);
+
+        var attachments = await LoadExpenseAttachmentsAsync(rows.Select(e => e.Id).ToList(), cancellationToken);
 
         return rows.Select(e =>
         {
-            names.TryGetValue(e.CommunityId, out var n);
+            var hasName = names.TryGetValue(e.CommunityId, out var n);
+            string? orgName = hasName ? n.Organization : null;
+            if (string.IsNullOrEmpty(orgName) && e.OrganizationId.HasValue)
+            {
+                orgNames.TryGetValue(e.OrganizationId.Value, out orgName);
+            }
+
             return ToDto(e) with
             {
-                CommunityName = names.TryGetValue(e.CommunityId, out var ne) ? ne.Community : null,
-                    OrganizationName = names.TryGetValue(e.CommunityId, out var ne2) ? ne2.Organization : null
+                CommunityName = e.CommunityId == Guid.Empty ? CommonSocietyLabel : (hasName ? n.Community : null),
+                OrganizationName = orgName,
+                OrganizationId = e.OrganizationId,
+                Scope = e.Scope,
+                Attachments = attachments.GetValueOrDefault(e.Id) ?? [],
             };
         }).ToList();
     }
@@ -500,10 +637,11 @@ public sealed class MaintenanceBillingService(
             throw new ForbiddenException("You do not have permission to record a maintenance expense.");
         }
 
-        authorizationGuard.EnsureCommunityAuthorized(request.CommunityId);
+        var (targetCommunityId, targetOrgId, scope) =
+            await ResolveExpenseTargetAsync(request.CommunityId, request.OrganizationId, cancellationToken);
 
         var category = await RequireValidCodeAsync(
-            request.Category, MasterDataKeys.MaintenanceExpenseCategory, request.CommunityId, "category", "expense category", cancellationToken);
+            request.Category, MasterDataKeys.MaintenanceExpenseCategory, targetCommunityId, "category", "expense category", cancellationToken);
 
         if (string.IsNullOrWhiteSpace(request.Title))
         {
@@ -521,7 +659,9 @@ public sealed class MaintenanceBillingService(
 
         var expense = new DomainMaintenanceExpense
         {
-            CommunityId = request.CommunityId,
+            OrganizationId = targetOrgId,
+            CommunityId = targetCommunityId,
+            Scope = scope,
             Direction = direction,
             Category = category,
             Title = request.Title.Trim(),
@@ -532,15 +672,16 @@ public sealed class MaintenanceBillingService(
         };
 
         db.MaintenanceExpenses.Add(expense);
+        await LinkExpenseAttachmentsAsync(expense.Id, request.AttachmentFileIds, cancellationToken);
 
         await audit.AppendAsync(
-            new AuditEntry("Create", "MaintenanceExpense", expense.Id.ToString(), expense.CommunityId,
-                Detail: $"category={expense.Category}; amount={expense.Amount}"),
+            new AuditEntry("Create", "MaintenanceExpense", expense.Id.ToString(), targetCommunityId,
+                Detail: $"scope={scope}; org={targetOrgId}; category={expense.Category}; amount={expense.Amount}"),
             cancellationToken);
 
         await db.SaveChangesAsync(cancellationToken);
 
-        return ToDto(expense);
+        return ToDto(expense) with { Attachments = (await LoadExpenseAttachmentsAsync([expense.Id], cancellationToken)).GetValueOrDefault(expense.Id) ?? [] };
     }
 
     public async Task<MaintenanceExpenseDto> UpdateExpenseAsync(Guid expenseId, SaveMaintenanceExpenseRequest request, CancellationToken cancellationToken = default)
@@ -555,7 +696,16 @@ public sealed class MaintenanceBillingService(
         var expense = await db.MaintenanceExpenses.FirstOrDefaultAsync(e => e.Id == expenseId, cancellationToken)
             ?? throw new NotFoundException("Maintenance expense not found.");
 
-        authorizationGuard.EnsureCommunityAuthorized(expense.CommunityId);
+        // The caller must be allowed to change the entry where it is now ...
+        EnsureExpenseAuthorized(expense);
+
+        // ... and where it is moved to (a wing, or the society-level common ledger).
+        var (targetCommunityId, targetOrgId, scope) = await ResolveExpenseTargetAsync(
+            request.CommunityId, request.OrganizationId ?? expense.OrganizationId, cancellationToken);
+
+        expense.CommunityId = targetCommunityId;
+        expense.OrganizationId = targetOrgId;
+        expense.Scope = scope;
 
         var category = await RequireValidCodeAsync(
             request.Category, MasterDataKeys.MaintenanceExpenseCategory, expense.CommunityId, "category", "expense category", cancellationToken);
@@ -579,6 +729,7 @@ public sealed class MaintenanceBillingService(
         expense.SpentOnUtc = request.SpentOnUtc;
         expense.Vendor = Trimmed(request.Vendor) ?? string.Empty;
         expense.Notes = Trimmed(request.Notes) ?? string.Empty;
+        await LinkExpenseAttachmentsAsync(expense.Id, request.AttachmentFileIds, cancellationToken);
 
         await audit.AppendAsync(
             new AuditEntry("Update", "MaintenanceExpense", expense.Id.ToString(), expense.CommunityId,
@@ -587,7 +738,7 @@ public sealed class MaintenanceBillingService(
 
         await db.SaveChangesAsync(cancellationToken);
 
-        return ToDto(expense);
+        return ToDto(expense) with { Attachments = (await LoadExpenseAttachmentsAsync([expense.Id], cancellationToken)).GetValueOrDefault(expense.Id) ?? [] };
     }
 
     public async Task DeleteExpenseAsync(Guid expenseId, CancellationToken cancellationToken = default)
@@ -601,7 +752,7 @@ public sealed class MaintenanceBillingService(
         var expense = await db.MaintenanceExpenses.FirstOrDefaultAsync(e => e.Id == expenseId, cancellationToken)
             ?? throw new NotFoundException("Maintenance expense not found.");
 
-        authorizationGuard.EnsureCommunityAuthorized(expense.CommunityId);
+        EnsureExpenseAuthorized(expense);
 
         expense.IsDeleted = true;
         expense.DeletedAtUtc = clock.UtcNow;
@@ -701,11 +852,23 @@ public sealed class MaintenanceBillingService(
         return new GenerateBillsResult(request.CommunityId, request.PeriodYear, request.PeriodMonth, toCreate.Count, skipped);
     }
 
-    public async Task<PagedData<MaintenanceBillDto>> ListBillsAsync(ListQueryParameters parameters, Guid? communityId = null, Guid? organizationId = null, CancellationToken cancellationToken = default)
+    public async Task<PagedData<MaintenanceBillDto>> ListBillsAsync(ListQueryParameters parameters, Guid? communityId = null, Guid? organizationId = null, bool pendingOnly = false, bool awaitingApprovalOnly = false, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(parameters);
 
         var query = db.MaintenanceBills.AsNoTracking().AsQueryable();
+
+        // Pending dues: bills with money still to collect (unpaid or partly paid).
+        if (pendingOnly)
+        {
+            query = query.Where(b => b.Status == DomainMaintenanceBillStatuses.Unpaid || b.Status == DomainMaintenanceBillStatuses.PartiallyPaid);
+        }
+
+        // Bills with a resident payment waiting for an admin to approve it.
+        if (awaitingApprovalOnly)
+        {
+            query = query.Where(b => db.MaintenancePayments.Any(p => p.MaintenanceBillId == b.Id && p.Status == DomainPendingApproval));
+        }
 
         if (communityId.HasValue && communityId.Value != Guid.Empty)
         {
@@ -721,7 +884,8 @@ public sealed class MaintenanceBillingService(
         }
 
         var paged = await query.ToPagedResultAsync(
-            parameters, BillQueryConfig, b => ToDto(b), pageSizePolicy, executor, cancellationToken);
+            parameters, BillQueryConfig, b => ToDto(b), pageSizePolicy, executor, cancellationToken,
+            defaultOrder: OrderBillsByPeriodThenUnit);
 
         var names = await App.Infrastructure.Community.UnitService.ResolveCommunityOrgNamesAsync(
             db, paged.Items.Select(b => b.CommunityId), cancellationToken);
@@ -730,12 +894,14 @@ public sealed class MaintenanceBillingService(
             paged.Items.Select(b => b.UnitId), cancellationToken);
 
         var billIds = paged.Items.Select(b => b.Id).ToList();
-        var pendingBillIds = await db.MaintenancePayments.AsNoTracking()
+        // The oldest payment awaiting approval on each bill (approved or rejected straight from the row).
+        var pendingByBill = (await db.MaintenancePayments.AsNoTracking()
             .Where(p => p.Status == DomainPendingApproval && billIds.Contains(p.MaintenanceBillId))
-            .Select(p => p.MaintenanceBillId)
-            .Distinct()
-            .ToListAsync(cancellationToken);
-        var pendingSet = pendingBillIds.ToHashSet();
+            .OrderBy(p => p.PaidAtUtc)
+            .Select(p => new { p.MaintenanceBillId, p.Id, p.Amount })
+            .ToListAsync(cancellationToken))
+            .GroupBy(p => p.MaintenanceBillId)
+            .ToDictionary(g => g.Key, g => g.First());
 
         return new PagedData<MaintenanceBillDto>
         {
@@ -749,7 +915,9 @@ public sealed class MaintenanceBillingService(
                     {
                         enriched = enriched with { UnitNumber = un };
                     }
-                    return pendingSet.Contains(b.Id) ? enriched with { PendingApproval = true } : enriched;
+                    return pendingByBill.TryGetValue(b.Id, out var pp)
+                        ? enriched with { PendingApproval = true, PendingPaymentId = pp.Id, PendingPaymentAmount = pp.Amount }
+                        : enriched;
                 })
                 .ToList(),
             Page = paged.Page,
@@ -757,6 +925,17 @@ public sealed class MaintenanceBillingService(
             TotalCount = paged.TotalCount,
         };
     }
+
+    /// <summary>
+    /// Default bill order: newest month first, then by unit (wing, then flat number) so a month's
+    /// bills are never shown in random order. Used when the client asks for no sort.
+    /// </summary>
+    private IOrderedQueryable<DomainMaintenanceBill> OrderBillsByPeriodThenUnit(IQueryable<DomainMaintenanceBill> bills) =>
+        bills.OrderByDescending(b => b.PeriodYear)
+            .ThenByDescending(b => b.PeriodMonth)
+            .ThenBy(b => db.Units.Where(u => u.Id == b.UnitId).Select(u => u.UnitNumber.Substring(0, 1)).FirstOrDefault())
+            .ThenBy(b => db.Units.Where(u => u.Id == b.UnitId).Select(u => u.UnitNumber.Length).FirstOrDefault())
+            .ThenBy(b => db.Units.Where(u => u.Id == b.UnitId).Select(u => u.UnitNumber).FirstOrDefault());
 
     private async Task<Dictionary<Guid, string>> ResolveUnitNumbersAsync(
         IEnumerable<Guid> unitIds, CancellationToken cancellationToken)
@@ -851,7 +1030,7 @@ public sealed class MaintenanceBillingService(
         if (!approveNow && request.SubmittedByResident)
         {
             var unitNumber = await UnitNumberAsync(bill.UnitId, cancellationToken);
-            await NotifyPaymentApproversAsync(bill.CommunityId, new Dictionary<string, string>
+            await NotifyPaymentApproversAsync(bill.CommunityId, payment.Id, new Dictionary<string, string>
             {
                 ["amount"] = request.Amount.ToString("0.00"),
                 ["unitNumber"] = unitNumber,
@@ -1046,9 +1225,16 @@ public sealed class MaintenanceBillingService(
             .ToListAsync(cancellationToken);
         var pendingSet = pendingBillIds.ToHashSet();
 
-        var rows = await db.MaintenanceBills.AsNoTracking()
+        var query = db.MaintenanceBills.AsNoTracking()
             .Where(b => (b.Status == DomainMaintenanceBillStatuses.Unpaid || b.Status == DomainMaintenanceBillStatuses.PartiallyPaid)
-                && (b.DueDateUtc == null || b.DueDateUtc <= cutoff))
+                && (b.DueDateUtc == null || b.DueDateUtc <= cutoff));
+
+        if (currentUser.UnitId.HasValue)
+        {
+            query = query.Where(b => b.UnitId == currentUser.UnitId.Value);
+        }
+
+        var rows = await query
             .OrderBy(b => b.DueDateUtc)
             .ToListAsync(cancellationToken);
 
@@ -1067,7 +1253,22 @@ public sealed class MaintenanceBillingService(
             throw new ForbiddenException("You do not have permission to view maintenance bills.");
         }
 
-        var paged = await db.MaintenanceBills.AsNoTracking().ToPagedResultAsync(
+        // "My bills" means the bills of the caller's own unit. A user with no unit (an admin who
+        // is not a resident) has none; without this they would see every bill of their wings.
+        if (currentUser.UnitId is not { } myUnitId)
+        {
+            return new PagedData<MaintenanceBillDto>
+            {
+                Items = [],
+                Page = parameters.Page ?? 1,
+                PageSize = parameters.PageSize ?? 0,
+                TotalCount = 0,
+            };
+        }
+
+        var myBillsQuery = db.MaintenanceBills.AsNoTracking().Where(b => b.UnitId == myUnitId);
+
+        var paged = await myBillsQuery.ToPagedResultAsync(
             parameters, MyBillQueryConfig, b => ToDto(b), pageSizePolicy, executor, cancellationToken);
 
         var unitNumbers = await ResolveUnitNumbersAsync(
@@ -1157,22 +1358,21 @@ public sealed class MaintenanceBillingService(
     }
 
     private async Task NotifyPaymentApproversAsync(
-        Guid communityId, IReadOnlyDictionary<string, string> placeholders, CancellationToken cancellationToken)
+        Guid communityId, Guid paymentId, IReadOnlyDictionary<string, string> placeholders, CancellationToken cancellationToken)
     {
-        var approverUserIds = await (
-            from u in db.Users.AsNoTracking()
-            where (u.CommunityId == communityId || u.CommunityId == null) && u.RoleId != null
-            join rp in db.RolePermissions.AsNoTracking() on u.RoleId!.Value equals rp.RoleId
-            join p in db.Permissions.AsNoTracking() on rp.PermissionId equals p.Id
-            where p.ResourceType == "MaintenancePayment" && p.Action == PermissionAction.Approve
-            select u.Id)
-            .Distinct()
-            .ToListAsync(cancellationToken);
+        // Every wing admin, every organization admin of the society, and any other payment approver.
+        var recipients = await App.Infrastructure.Notifications.ApprovalRecipients.ResolveAsync(
+            db, communityId, "MaintenancePayment", PermissionAction.Approve, cancellationToken);
 
-        foreach (var userId in approverUserIds)
+        // Tapping the notification opens the screen where the admin approves or rejects it.
+        var payload = App.Infrastructure.Notifications.ApprovalRecipients.ActionPayload(
+            "pending_payment_approval", paymentId, communityId);
+
+        var submitter = currentUser.UserId;
+        foreach (var userId in recipients.Where(id => id != submitter))
         {
             await notifications.EnqueueAsync(
-                new NotificationRequest(NotificationTemplateKeys.MaintenancePaymentSubmitted, userId, communityId, placeholders),
+                new NotificationRequest(NotificationTemplateKeys.MaintenancePaymentSubmitted, userId, communityId, placeholders, payload),
                 cancellationToken);
         }
     }
@@ -1254,6 +1454,73 @@ public sealed class MaintenanceBillingService(
             .ToListAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Where a ledger entry goes. A community id means a wing-level entry (organization taken from
+    /// the wing, never from the request). No community means a society-level common entry
+    /// (watchman, security, common electricity ...), which only an organization-level admin may write.
+    /// </summary>
+    private async Task<(Guid CommunityId, Guid? OrganizationId, string Scope)> ResolveExpenseTargetAsync(
+        Guid? requestedCommunityId, Guid? requestedOrganizationId, CancellationToken cancellationToken)
+    {
+        if (requestedCommunityId is { } communityId && communityId != Guid.Empty)
+        {
+            authorizationGuard.EnsureCommunityAuthorized(communityId);
+
+            var wingOrgId = await db.Communities.AsNoTracking().IgnoreQueryFilters()
+                .Where(c => c.Id == communityId && !c.IsDeleted)
+                .Select(c => (Guid?)c.OrganizationId)
+                .FirstOrDefaultAsync(cancellationToken)
+                ?? throw new ValidationException("communityId", "The selected wing was not found.");
+
+            return (communityId, wingOrgId, ScopeWing);
+        }
+
+        var orgId = currentUser.IsSuperAdmin
+            ? requestedOrganizationId ?? currentUser.OrganizationId
+            : currentUser.OrganizationId;
+
+        if (orgId is not { } societyOrgId || societyOrgId == Guid.Empty)
+        {
+            throw new ValidationException("organizationId", "Select a society for a society-level (common) expense.");
+        }
+
+        if (!currentUser.IsSuperAdmin && requestedOrganizationId is { } ro && ro != Guid.Empty && ro != societyOrgId)
+        {
+            throw new ForbiddenException("You can only record expenses for your own society.");
+        }
+
+        EnsureSocietyLevelAllowed(societyOrgId);
+        return (Guid.Empty, societyOrgId, ScopeSociety);
+    }
+
+    private void EnsureExpenseAuthorized(DomainMaintenanceExpense expense)
+    {
+        if (expense.CommunityId == Guid.Empty)
+        {
+            EnsureSocietyLevelAllowed(expense.OrganizationId ?? Guid.Empty);
+        }
+        else
+        {
+            authorizationGuard.EnsureCommunityAuthorized(expense.CommunityId);
+        }
+    }
+
+    private void EnsureSocietyLevelAllowed(Guid organizationId)
+    {
+        if (currentUser.IsSuperAdmin)
+        {
+            return;
+        }
+
+        var isOrgLevelAdmin = currentUser.IsOrganizationAdmin || currentUser.IsInRole(SocietyAdminRole);
+        if (isOrgLevelAdmin && organizationId != Guid.Empty && currentUser.OrganizationId == organizationId)
+        {
+            return;
+        }
+
+        throw new ForbiddenException("Only a society (organization) admin can manage society-level common expenses.");
+    }
+
     private async Task RequireUnitInCommunityAsync(Guid unitId, Guid communityId, CancellationToken cancellationToken)
     {
         var unitCommunityId = await db.Units.AsNoTracking()
@@ -1276,7 +1543,7 @@ public sealed class MaintenanceBillingService(
         }
 
         var code = value.Trim();
-        var allowed = await config.GetMasterDataAsync(listKey, communityId, cancellationToken: cancellationToken);
+        var allowed = await config.GetMasterDataAsync(listKey, communityId == Guid.Empty ? null : communityId, cancellationToken: cancellationToken);
         if (!allowed.Any(e => string.Equals(e.Code, code, StringComparison.Ordinal)))
         {
             throw new ValidationException(field, $"'{code}' is not a valid {what}.");
@@ -1288,6 +1555,72 @@ public sealed class MaintenanceBillingService(
     private static string? Trimmed(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
+    private const string ExpenseAttachmentType = App.Domain.Files.AttachmentTypes.MaintenanceExpense;
+    private const int MaxExpenseAttachments = 10;
+
+    /// <summary>
+    /// Makes <paramref name="fileIds"/> the attachments of the expense. Files are uploaded first
+    /// (POST /api/v1/files with owningResourceType=MaintenanceExpense) and linked here by setting
+    /// their owner to the expense. Null leaves attachments unchanged; a file left out is removed.
+    /// </summary>
+    private async Task LinkExpenseAttachmentsAsync(Guid expenseId, IReadOnlyList<Guid>? fileIds, CancellationToken cancellationToken)
+    {
+        if (fileIds is null)
+        {
+            return;
+        }
+
+        var wanted = fileIds.Where(id => id != Guid.Empty).Distinct().ToList();
+        if (wanted.Count > MaxExpenseAttachments)
+        {
+            throw new ValidationException("attachmentFileIds", $"An expense can have at most {MaxExpenseAttachments} attachments.");
+        }
+
+        // Tenant filters apply: only files in wings the caller can access are found.
+        var files = await db.StoredFiles
+            .Where(f => f.OwningResourceType == ExpenseAttachmentType
+                && (wanted.Contains(f.Id) || f.OwningResourceId == expenseId))
+            .ToListAsync(cancellationToken);
+
+        foreach (var id in wanted)
+        {
+            var file = files.FirstOrDefault(f => f.Id == id)
+                ?? throw new ValidationException("attachmentFileIds", "An attachment was not found. Upload it again.");
+            if (file.OwningResourceId is { } owner && owner != expenseId)
+            {
+                throw new ValidationException("attachmentFileIds", "An attachment belongs to another expense.");
+            }
+            file.OwningResourceId = expenseId;
+        }
+
+        // Removed from the list: soft-delete so it no longer shows (the stored bytes stay for audit).
+        foreach (var file in files.Where(f => f.OwningResourceId == expenseId && !wanted.Contains(f.Id)))
+        {
+            file.IsDeleted = true;
+            file.DeletedAtUtc = clock.UtcNow;
+        }
+    }
+
+    private async Task<Dictionary<Guid, List<MaintenanceExpenseAttachmentDto>>> LoadExpenseAttachmentsAsync(
+        IReadOnlyList<Guid> expenseIds, CancellationToken cancellationToken)
+    {
+        if (expenseIds.Count == 0)
+        {
+            return new Dictionary<Guid, List<MaintenanceExpenseAttachmentDto>>();
+        }
+
+        var rows = await db.StoredFiles.AsNoTracking()
+            .Where(f => f.OwningResourceType == ExpenseAttachmentType
+                && f.OwningResourceId != null && expenseIds.Contains(f.OwningResourceId.Value))
+            .OrderBy(f => f.CreatedAtUtc)
+            .Select(f => new { ExpenseId = f.OwningResourceId!.Value, f.Id, f.FileName, f.ContentType, f.SizeBytes })
+            .ToListAsync(cancellationToken);
+
+        return rows.GroupBy(r => r.ExpenseId).ToDictionary(
+            g => g.Key,
+            g => g.Select(r => new MaintenanceExpenseAttachmentDto(r.Id, r.FileName, r.ContentType, r.SizeBytes)).ToList());
+    }
+
     private static MaintenanceChargeDto ToDto(DomainMaintenanceCharge c) =>
         new(c.Id, c.CommunityId, c.UnitId, c.Amount, c.Label, c.IsActive);
 
@@ -1296,7 +1629,8 @@ public sealed class MaintenanceBillingService(
             b.Amount - b.AmountPaid, b.Label, b.Status, b.DueDateUtc, b.IssuedAtUtc);
 
     private static MaintenanceExpenseDto ToDto(DomainMaintenanceExpense e) =>
-        new(e.Id, e.CommunityId, e.Direction, e.Category, e.Title, e.Amount, e.SpentOnUtc, e.Vendor, e.Notes);
+        new(e.Id, e.CommunityId, e.Direction, e.Category, e.Title, e.Amount, e.SpentOnUtc, e.Vendor, e.Notes,
+            OrganizationId: e.OrganizationId, Scope: e.Scope);
 
     private static MaintenancePaymentDto ToDto(DomainMaintenancePayment p) =>
         new(p.Id, p.CommunityId, p.MaintenanceBillId, p.UnitId ?? Guid.Empty, p.Amount, p.Method, p.Reference, p.PaidAtUtc,
